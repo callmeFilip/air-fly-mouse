@@ -71,7 +71,6 @@ static void MX_GPIO_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
 static void HID_MouseMove(int8_t dx, int8_t dy)
 {
     uint8_t report[4];
