@@ -20,12 +20,6 @@
 #include "main.h"
 #include "usb_device.h"
 
-
-/* Private includes ----------------------------------------------------------*/
-/* USER CODE BEGIN Includes */
-#include "usbd_hid.h"
-/* USER CODE END Includes */
-
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 
@@ -57,8 +51,6 @@
 
 /* USER CODE BEGIN PV */
 
-extern USBD_HandleTypeDef hUsbDeviceFS;
-
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -71,32 +63,6 @@ static void MX_GPIO_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
-static void HID_MouseMove(int8_t dx, int8_t dy)
-{
-    uint8_t report[4];
-
-    // button presses (8 bits for 8 buttons; bit 1 is for left, bit 2 for right,
-    // bit 3 for middle, other bits are unused. value 1 for pressed 0 for released)
-    report[0] = 0x00;
-    report[1] = (uint8_t)dx;
-    report[2] = (uint8_t)dy;
-    report[3] = 0x00;   // wheel
-
-    USBD_HID_SendReport(&hUsbDeviceFS, report, sizeof(report));
-}
-
-static void HID_MouseClickLeft(void)
-{
-    uint8_t report[4] = {0};
-
-    report[0] = 0x01; // left down
-    USBD_HID_SendReport(&hUsbDeviceFS, report, 4);
-    HAL_Delay(20);
-
-    report[0] = 0x00; // left up
-    USBD_HID_SendReport(&hUsbDeviceFS, report, 4);
-}
 
 /* USER CODE END 0 */
 
@@ -179,21 +145,7 @@ Error_Handler();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_14);
-
-	  HAL_Delay(10); // ms
-
-	  uint8_t report[4] = {0};
-
-	  report[0] = 0x01; // left down
-	  USBD_HID_SendReport(&hUsbDeviceFS, report, 4);
-
-	  HAL_Delay(20);
-
-	  HID_MouseMove(1, 0); // + X
-	  report[0] = 0x00; // left up
-	  USBD_HID_SendReport(&hUsbDeviceFS, report, 4);
-
+    USB_Device_Task();
   }
   /* USER CODE END 3 */
 }
