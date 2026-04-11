@@ -43,27 +43,63 @@
 /* USER CODE BEGIN 0 */
 enum
 {
-  USB_MOUSE_TOTAL_STEPS = 100U,
-  USB_MOUSE_STEP_X = 100,
-  USB_MOUSE_STEP_PERIOD_MS = 1000U,
-  USB_WINDOWS_KEY_PERIOD_MS = 1000U,
-  USB_WINDOWS_KEY_HOLD_MS = 20U
+  USB_DEMO_START_MENU_DELAY_MS = 500U,
+  USB_DEMO_PRE_ENTER_DELAY_MS = 500U,
+  USB_DEMO_APP_LAUNCH_DELAY_MS = 1000U,
+  USB_DEMO_MOUSE_STEP_PERIOD_MS = 1000U,
+  USB_DEMO_MOUSE_STEP_X = 100
 };
+
+typedef enum
+{
+  USB_KEYBOARD_TX_IDLE = 0,
+  USB_KEYBOARD_TX_PRESS_PENDING,
+  USB_KEYBOARD_TX_RELEASE_PENDING
+} usb_keyboard_tx_state_t;
+
+typedef enum
+{
+  USB_DEMO_STAGE_WAIT_BUTTON_PRESS = 0,
+  USB_DEMO_STAGE_PRESS_WINDOWS_KEY,
+  USB_DEMO_STAGE_WAIT_START_MENU,
+  USB_DEMO_STAGE_TYPE_NOTEPAD,
+  USB_DEMO_STAGE_WAIT_BEFORE_ENTER,
+  USB_DEMO_STAGE_PRESS_ENTER,
+  USB_DEMO_STAGE_WAIT_NOTEPAD,
+  USB_DEMO_STAGE_TYPE_HELLO_WORLD,
+  USB_DEMO_STAGE_MOVE_MOUSE
+} usb_demo_stage_t;
 
 typedef struct
 {
+  hid_keyboard_report_t report;
+  usb_keyboard_tx_state_t state;
+} usb_keyboard_tx_t;
+
+typedef struct
+{
+  usb_demo_stage_t stage;
+  uint32_t deadline_ms;
   uint32_t next_mouse_step_ms;
-  uint32_t next_windows_key_press_ms;
-  uint32_t windows_key_release_ms;
-  uint16_t mouse_steps_sent;
-  bool windows_key_down;
+  uint8_t text_index;
 } usb_demo_state_t;
 
+static usb_keyboard_tx_t s_keyboard_tx;
 static usb_demo_state_t s_demo_state;
 
+static uint8_t const s_ascii_to_keycode[128][2] = {HID_ASCII_TO_KEYCODE};
+static char const s_demo_launch_text[] = "notepad";
+static char const s_demo_message_text[] = "hello world";
+
 static void USB_Device_PeripheralInit(void);
+static void USB_KeyboardTx_Reset(void);
+static void USB_KeyboardTx_Task(void);
+static bool USB_KeyboardTx_Ready(void);
 static void USB_InputDemo_Reset(void);
 static void USB_InputDemo_Task(uint32_t now_ms);
+static bool USB_InputDemo_TypeText(char const *text);
+static bool USB_InputDemo_SendAscii(char ch);
+static bool USB_InputDemo_ButtonPressed(void);
 
 /* USER CODE END 0 */
 
@@ -98,6 +134,7 @@ void MX_USB_DEVICE_Init(void)
     Error_Handler();
   }
 
+  USB_KeyboardTx_Reset();
   USB_InputDemo_Reset();
 }
 
@@ -157,52 +194,222 @@ static void USB_Device_PeripheralInit(void)
   HAL_NVIC_EnableIRQ(OTG_FS_IRQn);
 }
 
+static void USB_KeyboardTx_Reset(void)
+{
+  s_keyboard_tx.report = (hid_keyboard_report_t){0};
+  s_keyboard_tx.state = USB_KEYBOARD_TX_IDLE;
+}
+
+static bool USB_KeyboardTx_Ready(void)
+{
+  return tud_mounted() && !tud_suspended() && tud_hid_ready();
+}
+
 static void USB_InputDemo_Reset(void)
 {
-  uint32_t const now_ms = HAL_GetTick();
+  s_demo_state.stage = USB_DEMO_STAGE_WAIT_BUTTON_PRESS;
+  s_demo_state.deadline_ms = 0U;
+  s_demo_state.next_mouse_step_ms = 0U;
+  s_demo_state.text_index = 0U;
+}
 
-  s_demo_state.next_mouse_step_ms = now_ms + USB_MOUSE_STEP_PERIOD_MS;
-  s_demo_state.next_windows_key_press_ms = now_ms + USB_WINDOWS_KEY_PERIOD_MS;
-  s_demo_state.windows_key_release_ms = 0U;
-  s_demo_state.mouse_steps_sent = 0U;
-  s_demo_state.windows_key_down = false;
+static bool USB_InputDemo_ButtonPressed(void)
+{
+  return (HAL_GPIO_ReadPin(USER_BTN_GPIO_Port, USER_BTN_Pin) == GPIO_PIN_SET);
+}
+
+static bool USB_InputDemo_SendAscii(char ch)
+{
+  uint8_t const ascii = (uint8_t)ch;
+  uint8_t modifier = 0U;
+  uint8_t keycode = HID_KEY_NONE;
+
+  if (ascii >= 128U)
+  {
+    return false;
+  }
+
+  keycode = s_ascii_to_keycode[ascii][1];
+  if (keycode == HID_KEY_NONE)
+  {
+    return false;
+  }
+
+  if (s_ascii_to_keycode[ascii][0] != 0U)
+  {
+    modifier = KEYBOARD_MODIFIER_LEFTSHIFT;
+  }
+
+  return USB_Device_SendKeyWithModifier(modifier, keycode);
+}
+
+static bool USB_InputDemo_TypeText(char const *text)
+{
+  char const next_char = text[s_demo_state.text_index];
+
+  if (next_char == '\0')
+  {
+    return !USB_Device_KeyboardBusy();
+  }
+
+  if (USB_Device_KeyboardBusy())
+  {
+    return false;
+  }
+
+  if (USB_InputDemo_SendAscii(next_char))
+  {
+    s_demo_state.text_index++;
+  }
+
+  return false;
 }
 
 static void USB_InputDemo_Task(uint32_t now_ms)
 {
-  if (!tud_mounted() || tud_suspended() || !tud_hid_ready())
+  if (!tud_mounted() || tud_suspended())
   {
     return;
   }
 
-  if (s_demo_state.windows_key_down && (now_ms >= s_demo_state.windows_key_release_ms))
+  switch (s_demo_state.stage)
   {
-    (void)tud_hid_keyboard_report(REPORT_ID_KEYBOARD, 0U, NULL);
-    s_demo_state.windows_key_down = false;
+    case USB_DEMO_STAGE_WAIT_BUTTON_PRESS:
+      if (USB_InputDemo_ButtonPressed())
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_PRESS_WINDOWS_KEY;
+      }
+      break;
+
+    case USB_DEMO_STAGE_PRESS_WINDOWS_KEY:
+      if (USB_Device_SendKeyWithModifier(KEYBOARD_MODIFIER_LEFTGUI, HID_KEY_NONE))
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_WAIT_START_MENU;
+        s_demo_state.deadline_ms = now_ms + USB_DEMO_START_MENU_DELAY_MS;
+      }
+      break;
+
+    case USB_DEMO_STAGE_WAIT_START_MENU:
+      if (now_ms >= s_demo_state.deadline_ms)
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_TYPE_NOTEPAD;
+        s_demo_state.text_index = 0U;
+      }
+      break;
+
+    case USB_DEMO_STAGE_TYPE_NOTEPAD:
+      if (USB_InputDemo_TypeText(s_demo_launch_text))
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_WAIT_BEFORE_ENTER;
+        s_demo_state.deadline_ms = now_ms + USB_DEMO_PRE_ENTER_DELAY_MS;
+      }
+      break;
+
+    case USB_DEMO_STAGE_WAIT_BEFORE_ENTER:
+      if (now_ms >= s_demo_state.deadline_ms)
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_PRESS_ENTER;
+      }
+      break;
+
+    case USB_DEMO_STAGE_PRESS_ENTER:
+      if (USB_Device_SendKey(HID_KEY_ENTER))
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_WAIT_NOTEPAD;
+        s_demo_state.deadline_ms = now_ms + USB_DEMO_APP_LAUNCH_DELAY_MS;
+      }
+      break;
+
+    case USB_DEMO_STAGE_WAIT_NOTEPAD:
+      if (now_ms >= s_demo_state.deadline_ms)
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_TYPE_HELLO_WORLD;
+        s_demo_state.text_index = 0U;
+      }
+      break;
+
+    case USB_DEMO_STAGE_TYPE_HELLO_WORLD:
+      if (USB_InputDemo_TypeText(s_demo_message_text))
+      {
+        s_demo_state.stage = USB_DEMO_STAGE_MOVE_MOUSE;
+        s_demo_state.next_mouse_step_ms = now_ms + USB_DEMO_MOUSE_STEP_PERIOD_MS;
+      }
+      break;
+
+    case USB_DEMO_STAGE_MOVE_MOUSE:
+      if ((now_ms >= s_demo_state.next_mouse_step_ms) && tud_hid_ready())
+      {
+        if (tud_hid_mouse_report(REPORT_ID_MOUSE, 0U, USB_DEMO_MOUSE_STEP_X, 0, 0, 0))
+        {
+          s_demo_state.next_mouse_step_ms = now_ms + USB_DEMO_MOUSE_STEP_PERIOD_MS;
+        }
+      }
+      break;
+
+    default:
+      USB_InputDemo_Reset();
+      break;
+  }
+}
+
+static void USB_KeyboardTx_Task(void)
+{
+  if ((s_keyboard_tx.state == USB_KEYBOARD_TX_IDLE) || !USB_KeyboardTx_Ready())
+  {
     return;
   }
 
-  if ((!s_demo_state.windows_key_down) && (now_ms >= s_demo_state.next_windows_key_press_ms))
+  if (s_keyboard_tx.state == USB_KEYBOARD_TX_PRESS_PENDING)
   {
-    (void)tud_hid_keyboard_report(REPORT_ID_KEYBOARD, KEYBOARD_MODIFIER_LEFTGUI, NULL);
-    s_demo_state.windows_key_down = true;
-    s_demo_state.windows_key_release_ms = now_ms + USB_WINDOWS_KEY_HOLD_MS;
-    s_demo_state.next_windows_key_press_ms = now_ms + USB_WINDOWS_KEY_PERIOD_MS;
+    if (tud_hid_keyboard_report(REPORT_ID_KEYBOARD,
+                                s_keyboard_tx.report.modifier,
+                                s_keyboard_tx.report.keycode))
+    {
+      s_keyboard_tx.state = USB_KEYBOARD_TX_RELEASE_PENDING;
+    }
     return;
   }
 
-  if ((s_demo_state.mouse_steps_sent < USB_MOUSE_TOTAL_STEPS) && (now_ms >= s_demo_state.next_mouse_step_ms))
+  if (tud_hid_keyboard_report(REPORT_ID_KEYBOARD, 0U, NULL))
   {
-    (void)tud_hid_mouse_report(REPORT_ID_MOUSE, 0U, USB_MOUSE_STEP_X, 0, 0, 0);
-    s_demo_state.mouse_steps_sent++;
-    s_demo_state.next_mouse_step_ms = now_ms + USB_MOUSE_STEP_PERIOD_MS;
+    USB_KeyboardTx_Reset();
   }
 }
 
 void USB_Device_Task(void)
 {
   tud_task();
+  USB_KeyboardTx_Task();
   USB_InputDemo_Task(HAL_GetTick());
+}
+
+bool USB_Device_SendKey(uint8_t keycode)
+{
+  return USB_Device_SendKeyWithModifier(0U, keycode);
+}
+
+bool USB_Device_SendKeyWithModifier(uint8_t modifier, uint8_t keycode)
+{
+  if (((modifier == 0U) && (keycode == HID_KEY_NONE)) ||
+      !tud_mounted() ||
+      tud_suspended() ||
+      USB_Device_KeyboardBusy())
+  {
+    return false;
+  }
+
+  s_keyboard_tx.report = (hid_keyboard_report_t){0};
+  s_keyboard_tx.report.modifier = modifier;
+  s_keyboard_tx.report.keycode[0] = keycode;
+  s_keyboard_tx.state = USB_KEYBOARD_TX_PRESS_PENDING;
+
+  USB_KeyboardTx_Task();
+  return true;
+}
+
+bool USB_Device_KeyboardBusy(void)
+{
+  return (s_keyboard_tx.state != USB_KEYBOARD_TX_IDLE);
 }
 
 uint32_t tusb_time_millis_api(void)
@@ -212,12 +419,23 @@ uint32_t tusb_time_millis_api(void)
 
 void tud_mount_cb(void)
 {
+  USB_KeyboardTx_Reset();
   USB_InputDemo_Reset();
 }
 
 void tud_umount_cb(void)
 {
-  s_demo_state.windows_key_down = false;
+  USB_KeyboardTx_Reset();
+  USB_InputDemo_Reset();
+}
+
+void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len)
+{
+  (void)instance;
+  (void)report;
+  (void)len;
+
+  USB_KeyboardTx_Task();
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type,
@@ -242,4 +460,3 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_
   (void)bufsize;
 }
 /* USER CODE END 1 */
-
