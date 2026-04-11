@@ -28,9 +28,14 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include <stdbool.h>
-#include <stdint.h>
 
-#include "tusb.h"
+#include "stm32h7xx.h"
+#include "stm32h7xx_hal.h"
+#include "usbd_def.h"
+
+/* USER CODE BEGIN INCLUDE */
+
+/* USER CODE END INCLUDE */
 
 /** @addtogroup USBD_OTG_DRIVER
   * @{
@@ -79,6 +84,8 @@ void MX_USB_DEVICE_Init(void);
  */
 /* USER CODE BEGIN FD */
 void USB_Device_Task(void);
+bool USB_Device_TypeText(char const *text);
+bool USB_Device_SendMouseReport(uint8_t buttons, int8_t x, int8_t y, int8_t vertical, int8_t horizontal);
 /* keycode uses HID_KEY_* definitions from TinyUSB hid.h */
 bool USB_Device_SendKey(uint8_t keycode);
 /* modifier uses KEYBOARD_MODIFIER_* masks, keycode may be HID_KEY_NONE for modifier-only shortcuts */

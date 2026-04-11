@@ -20,6 +20,12 @@
 #include "main.h"
 #include "usb_device.h"
 
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <stdbool.h>
+
+/* USER CODE END Includes */
+
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 
@@ -49,7 +55,17 @@
 
 /* Private variables ---------------------------------------------------------*/
 
+UART_HandleTypeDef huart4;
+
 /* USER CODE BEGIN PV */
+enum
+{
+  UART_COMMAND_MAX_LENGTH = 96U
+};
+
+static char s_uart_command_buffer[UART_COMMAND_MAX_LENGTH];
+static uint16_t s_uart_command_length;
+static bool s_uart_command_overflow;
 
 /* USER CODE END PV */
 
@@ -57,7 +73,20 @@
 void SystemClock_Config(void);
 static void MPU_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_UART4_Init(void);
 /* USER CODE BEGIN PFP */
+static void UART_Bridge_Task(void);
+static void UART_Bridge_ProcessByte(uint8_t byte);
+static void UART_Bridge_ResetCommand(void);
+static void UART_Bridge_HandleCommand(char const *command);
+static bool UART_Bridge_ParseMouseCommand(char const *payload,
+                                          uint8_t *buttons,
+                                          int8_t *x,
+                                          int8_t *y,
+                                          int8_t *vertical,
+                                          int8_t *horizontal);
+static void Protocol_SkipWhitespace(char const **cursor);
+static bool Protocol_ParseInt32(char const **cursor, int32_t min_value, int32_t max_value, int32_t *value);
 
 /* USER CODE END PFP */
 
@@ -133,6 +162,7 @@ Error_Handler();
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_UART4_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
@@ -145,6 +175,7 @@ Error_Handler();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    UART_Bridge_Task();
     USB_Device_Task();
   }
   /* USER CODE END 3 */
@@ -212,6 +243,54 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief UART4 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_UART4_Init(void)
+{
+
+  /* USER CODE BEGIN UART4_Init 0 */
+
+  /* USER CODE END UART4_Init 0 */
+
+  /* USER CODE BEGIN UART4_Init 1 */
+
+  /* USER CODE END UART4_Init 1 */
+  huart4.Instance = UART4;
+  huart4.Init.BaudRate = 115200;
+  huart4.Init.WordLength = UART_WORDLENGTH_8B;
+  huart4.Init.StopBits = UART_STOPBITS_1;
+  huart4.Init.Parity = UART_PARITY_NONE;
+  huart4.Init.Mode = UART_MODE_TX_RX;
+  huart4.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart4.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart4.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart4.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart4.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart4, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart4, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN UART4_Init 2 */
+
+  /* USER CODE END UART4_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -224,9 +303,8 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_RESET);
@@ -238,18 +316,200 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : USER_BTN_Pin */
-  GPIO_InitStruct.Pin = USER_BTN_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(USER_BTN_GPIO_Port, &GPIO_InitStruct);
-
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
+static void UART_Bridge_Task(void)
+{
+  if (__HAL_UART_GET_FLAG(&huart4, UART_FLAG_ORE) != RESET)
+  {
+    __HAL_UART_CLEAR_OREFLAG(&huart4);
+    __HAL_UART_SEND_REQ(&huart4, UART_RXDATA_FLUSH_REQUEST);
+    s_uart_command_length = 0U;
+    s_uart_command_overflow = true;
+  }
+
+  while (__HAL_UART_GET_FLAG(&huart4, UART_FLAG_RXNE) != RESET)
+  {
+    UART_Bridge_ProcessByte((uint8_t)(huart4.Instance->RDR & 0xFFU));
+  }
+}
+
+static void UART_Bridge_ProcessByte(uint8_t byte)
+{
+  if (s_uart_command_overflow)
+  {
+    if (byte == '\0')
+    {
+      UART_Bridge_ResetCommand();
+    }
+    return;
+  }
+
+  if (byte == '\0')
+  {
+    if (s_uart_command_length > 0U)
+    {
+      s_uart_command_buffer[s_uart_command_length] = '\0';
+      UART_Bridge_HandleCommand(s_uart_command_buffer);
+    }
+
+    UART_Bridge_ResetCommand();
+    return;
+  }
+
+  if (s_uart_command_length >= (UART_COMMAND_MAX_LENGTH - 1U))
+  {
+    s_uart_command_length = 0U;
+    s_uart_command_overflow = true;
+    return;
+  }
+
+  s_uart_command_buffer[s_uart_command_length] = (char)byte;
+  s_uart_command_length++;
+}
+
+static void UART_Bridge_ResetCommand(void)
+{
+  s_uart_command_length = 0U;
+  s_uart_command_overflow = false;
+}
+
+static void UART_Bridge_HandleCommand(char const *command)
+{
+  uint8_t buttons = 0U;
+  int8_t x = 0;
+  int8_t y = 0;
+  int8_t vertical = 0;
+  int8_t horizontal = 0;
+
+  if ((command == NULL) || (command[0] == '\0'))
+  {
+    return;
+  }
+
+  if (command[0] == 'k')
+  {
+    (void)USB_Device_TypeText(&command[1]);
+    return;
+  }
+
+  if (command[0] == 'm')
+  {
+    if (UART_Bridge_ParseMouseCommand(&command[1], &buttons, &x, &y, &vertical, &horizontal))
+    {
+      (void)USB_Device_SendMouseReport(buttons, x, y, vertical, horizontal);
+    }
+  }
+}
+
+static bool UART_Bridge_ParseMouseCommand(char const *payload,
+                                          uint8_t *buttons,
+                                          int8_t *x,
+                                          int8_t *y,
+                                          int8_t *vertical,
+                                          int8_t *horizontal)
+{
+  static int32_t const k_min_values[5] = {0, -127, -127, -127, -127};
+  static int32_t const k_max_values[5] = {255, 127, 127, 127, 127};
+  int32_t parsed_values[5] = {0};
+  char const *cursor = payload;
+
+  if ((payload == NULL) || (buttons == NULL) || (x == NULL) || (y == NULL) || (vertical == NULL) ||
+      (horizontal == NULL))
+  {
+    return false;
+  }
+
+  for (uint32_t index = 0U; index < 5U; ++index)
+  {
+    if (!Protocol_ParseInt32(&cursor, k_min_values[index], k_max_values[index], &parsed_values[index]))
+    {
+      return false;
+    }
+
+    if (index < 4U)
+    {
+      if (*cursor != ',')
+      {
+        return false;
+      }
+
+      cursor++;
+    }
+  }
+
+  Protocol_SkipWhitespace(&cursor);
+  if (*cursor != '\0')
+  {
+    return false;
+  }
+
+  *buttons = (uint8_t)parsed_values[0];
+  *x = (int8_t)parsed_values[1];
+  *y = (int8_t)parsed_values[2];
+  *vertical = (int8_t)parsed_values[3];
+  *horizontal = (int8_t)parsed_values[4];
+  return true;
+}
+
+static void Protocol_SkipWhitespace(char const **cursor)
+{
+  while ((cursor != NULL) && (*cursor != NULL) &&
+         ((**cursor == ' ') || (**cursor == '\t') || (**cursor == '\r') || (**cursor == '\n')))
+  {
+    (*cursor)++;
+  }
+}
+
+static bool Protocol_ParseInt32(char const **cursor, int32_t min_value, int32_t max_value, int32_t *value)
+{
+  int64_t magnitude = 0;
+  int32_t sign = 1;
+  bool has_digit = false;
+
+  if ((cursor == NULL) || (*cursor == NULL) || (value == NULL))
+  {
+    return false;
+  }
+
+  Protocol_SkipWhitespace(cursor);
+
+  if ((**cursor == '+') || (**cursor == '-'))
+  {
+    if (**cursor == '-')
+    {
+      sign = -1;
+    }
+
+    (*cursor)++;
+  }
+
+  while ((**cursor >= '0') && (**cursor <= '9'))
+  {
+    has_digit = true;
+    magnitude = (magnitude * 10) + (int64_t)(**cursor - '0');
+    if (((sign > 0) && (magnitude > max_value)) ||
+        ((sign < 0) && ((-magnitude) < min_value)))
+    {
+      return false;
+    }
+
+    (*cursor)++;
+  }
+
+  if (!has_digit)
+  {
+    return false;
+  }
+
+  *value = (int32_t)(magnitude * sign);
+  Protocol_SkipWhitespace(cursor);
+  return true;
+}
 
 /* USER CODE END 4 */
 
